@@ -6,17 +6,29 @@
 #include "portio.h"
 #include "sv.h"
 
-#define FAILURE(line_num, line, ...)                                           \
+const char *path = "not provided";
+
+#define FAILURE(file_path, err_line_num, err_line_col, err_line, ...)          \
     do {                                                                       \
-        fprintf(stderr, "line %zu: ", line_num);                               \
+        fprintf(stderr, "[error]: ");                                          \
         fprintf(stderr, __VA_ARGS__);                                          \
-        fprintf(stderr, " -> " SV_FMT "\n", SV_ARGS(line));                    \
+        fprintf(stderr, "\n%s:%zu:%zu\n", file_path, err_line_num,             \
+                err_line_col);                                                 \
+        fprintf(stderr, " -> " SV_FMT "\n", SV_ARGS(err_line));                \
+        fprintf(stderr, "%*c", (int)err_line_col + 4, '^');                    \
+        fprintf(stderr, "\n");                                                 \
         exit(EXIT_FAILURE);                                                    \
     } while (0)
 
+typedef enum { SYMBOL_ADDR, SYMBOL_CONSTANT } SymbolKind;
+
 typedef struct {
     StringView name;
-    uint16_t addr;
+    SymbolKind kind;
+    union {
+        long value;
+        uint16_t addr;
+    };
 } Symbol;
 
 typedef struct {
@@ -160,6 +172,206 @@ int has_label(StringView line)
     return 1;
 }
 
+static long parse_directive_value(StringView line, size_t line_num,
+                                  StringView raw_line)
+{
+    sv_trim_left(&line);
+    StringView operand = sv_next_token(&line);
+
+    size_t line_col = operand.data - raw_line.data + 1;
+
+    if (operand.count == 0)
+        FAILURE(path, line_num, line_col, raw_line, "Missing operand");
+
+    if (line.count != 0) {
+        sv_trim_left(&line);
+        line_col = line.data - raw_line.data + 1;
+        FAILURE(path, line_num, line_col, raw_line, "Unknown field");
+    }
+
+    long val;
+    parse_err rc = parse_number(&operand, &val);
+
+    if (rc == ERRBASE)
+        FAILURE(path, line_num, line_col, raw_line, "invalid base");
+
+    if (rc != OK)
+        FAILURE(path, line_num, line_col, raw_line, "invalid value");
+
+    if (val < 0)
+        FAILURE(path, line_num, line_col, raw_line,
+                "expected non negative value");
+
+    return val;
+}
+
+static void handle_org(StringView line, uint32_t *locctr, size_t line_num,
+                       StringView raw_line)
+{
+    long val = parse_directive_value(line, line_num, raw_line);
+
+    sv_trim_left(&line);
+    size_t line_col = line.data - raw_line.data + 1;
+
+    if (val > UINT16_MAX)
+        FAILURE(path, line_num, line_col, raw_line, "value must be <= %d",
+                UINT16_MAX);
+
+    *locctr = val;
+
+    return;
+}
+
+static void handle_ds(StringView line, uint32_t *locctr, size_t line_num,
+                      StringView raw_line)
+{
+    long val = parse_directive_value(line, line_num, raw_line);
+
+    sv_trim_left(&line);
+    size_t line_col = line.data - raw_line.data + 1;
+
+    if (val > UINT16_MAX + 1 - *locctr)
+        FAILURE(path, line_num, line_col, raw_line,
+                "directive exceeds address space");
+
+    *locctr += val;
+
+    return;
+}
+
+static void handle_db(StringView line, uint32_t *locctr, size_t line_num,
+                      StringView raw_line)
+{
+    size_t count = 1;
+    StringView next = sv_next_token(&line);
+
+    size_t line_col = next.data - raw_line.data + 1;
+
+    if (next.count == 0)
+        FAILURE(path, line_num, line_col, raw_line,
+                "expected value, but got none");
+
+    for (;;) {
+        next = sv_next_token(&line);
+        if (next.count == 0)
+            break;
+
+        line_col = next.data - raw_line.data + 1;
+        ++count;
+    }
+
+    if (count > UINT16_MAX + 1 - *locctr)
+        FAILURE(path, line_num, line_col, raw_line,
+                "directive exceeds address space");
+
+    *locctr += count;
+
+    return;
+}
+
+static void handle_dw(StringView line, uint32_t *locctr, size_t line_num,
+                      StringView raw_line)
+{
+    size_t count = 1;
+    StringView next = sv_next_token(&line);
+
+    size_t line_col = next.data - raw_line.data + 1;
+
+    if (next.count == 0)
+        FAILURE(path, line_num, line_col, raw_line,
+                "expected value, but got none");
+
+    for (;;) {
+        next = sv_next_token(&line);
+
+        if (next.count == 0)
+            break;
+
+        line_col = next.data - raw_line.data + 1;
+
+        ++count;
+    }
+
+    if (count > (UINT16_MAX + 1 - *locctr) / 2)
+        FAILURE(path, line_num, line_col, raw_line,
+                "directive exceeds address space");
+
+    *locctr += 2 * count;
+
+    return;
+}
+
+static void handle_str(StringView line, uint32_t *locctr, size_t line_num,
+                       StringView raw_line)
+{
+    StringView str = {0};
+    size_t line_col;
+
+    int rc = sv_get_str_literal_doubleq(line, &str);
+
+    sv_trim_left(&line);
+    if (rc != 1) {
+        line_col = line.data - raw_line.data + 1;
+        FAILURE(path, line_num, line_col, raw_line,
+                "expected double quoted string literal");
+    }
+
+    sv_remove_doubleq(&str);
+
+    printf("line: " SV_FMT "\n", SV_ARGS(line));
+    printf("string found: " SV_FMT "\n", SV_ARGS(str));
+
+    line_col = str.data - raw_line.data + 1;
+
+    if (str.count > UINT16_MAX + 1 - *locctr)
+        FAILURE(path, line_num, line_col, raw_line,
+                "directive exceeds address space");
+
+    *locctr += str.count;
+
+    return;
+}
+
+static void handle_equ(StringView line, StringView var, SymbolTable *symtab,
+                       size_t line_num, StringView raw_line)
+{
+    size_t line_col = var.data - raw_line.data + 1;
+
+    if (!is_valid(var))
+        FAILURE(path, line_num, line_col, raw_line, "invalid label name");
+
+    if (symbol_contains(symtab, var))
+        FAILURE(path, line_num, line_col, raw_line, "duplicate label");
+
+    StringView operand = sv_next_token(&line);
+
+    line_col = operand.data - raw_line.data + 1;
+
+    if (operand.count == 0)
+        FAILURE(path, line_num, line_col, raw_line, "expected value");
+
+    sv_trim(&line);
+    if (line.count != 0) {
+        line_col = line.data - raw_line.data + 1;
+        FAILURE(path, line_num, line_col, raw_line,
+                "only one operand expected");
+    }
+
+    long val;
+    int rc = parse_number(&operand, &val);
+
+    if (rc == ERRBASE)
+        FAILURE(path, line_num, line_col, raw_line, "invalid base");
+
+    if (rc != OK)
+        FAILURE(path, line_num, line_col, raw_line, "invalid value");
+
+    Symbol x = {.name = var, .kind = SYMBOL_CONSTANT, .value = val};
+    da_append(*symtab, x);
+
+    return;
+}
+
 int main(int argc, char **argv)
 {
 
@@ -169,7 +381,7 @@ int main(int argc, char **argv)
     }
 
     // extract target file
-    const char *path = argv[1];
+    path = argv[1];
 
     FILE *fp = fopen(path, "r");
 
@@ -181,12 +393,14 @@ int main(int argc, char **argv)
     size_t file_size;
     char *file_buffer = read_entire_file(path, &file_size);
 
+    StringView file_orig = sv(file_buffer);
     StringView file = sv(file_buffer);
 
     // first pass -- goal: find labels
     SymbolTable SYMTAB = {0};
     uint32_t LOCCTR = 0;
-    size_t line_num = 0;
+    size_t line_num = 0, line_col = 0;
+
     while (file.count > 0) {
         line_num++;
         StringView raw_line = sv_chop_by_delim(&file, '\n');
@@ -195,9 +409,21 @@ int main(int argc, char **argv)
         sv_remove_comment(&line);
         sv_trim(&line);
 
-        printf("processing line %zu: " SV_FMT "\n", line_num, SV_ARGS(line));
+        printf("processing %s:%zu:%zu -> " SV_FMT "\n", path, line_num,
+               line_col, SV_ARGS(line));
+
         if (line.count == 0)
             continue;
+
+        // check for EQU directive: var EQU imed
+        StringView line_copy = line;
+        StringView var = sv_next_token(&line_copy);
+        StringView equ = sv_next_token(&line_copy);
+
+        if (sv_eq_cstr_ignore_case(equ, "EQU")) {
+            handle_equ(line_copy, var, &SYMTAB, line_num, raw_line);
+            continue;
+        }
 
         StringView symbol = {0};
 
@@ -207,22 +433,26 @@ int main(int argc, char **argv)
             printf("SYMBOL FOUND: " SV_FMT "\n", SV_ARGS(symbol));
 
             if (symbol.count == 0) {
-                FAILURE(line_num, raw_line, "label must have a identifier");
+                FAILURE(path, line_num, line_col, raw_line,
+                        "label must have a identifier");
             }
 
             if (LOCCTR > UINT16_MAX) {
-                FAILURE(line_num, raw_line, "label exceeds address space");
+                FAILURE(path, line_num, line_col, raw_line,
+                        "label exceeds address space");
             }
 
             if (symbol_contains(&SYMTAB, symbol)) {
-                FAILURE(line_num, raw_line, "duplicate label");
+                FAILURE(path, line_num, line_col, raw_line, "duplicate label");
             }
 
             if (!is_valid(symbol)) {
-                FAILURE(line_num, raw_line, "invalid label name");
+                FAILURE(path, line_num, line_col, raw_line,
+                        "invalid label name");
             }
 
-            Symbol label = {.name = symbol, .addr = LOCCTR};
+            Symbol label = {
+                .name = symbol, .kind = SYMBOL_ADDR, .addr = LOCCTR};
             da_append(SYMTAB, label);
         }
 
@@ -233,123 +463,27 @@ int main(int argc, char **argv)
         StringView tag = sv_next_token(&line);
 
         if (sv_eq_cstr_ignore_case(tag, "ORG")) {
-            StringView imed = sv_chop_by_type(&line, isspace);
-
-            if (imed.count == 0)
-                FAILURE(line_num, raw_line, "Missing operand");
-
-            sv_trim_left(&line);
-
-            if (line.count != 0)
-                FAILURE(line_num, raw_line, "Unknown field");
-
-            long val;
-            parse_err rc = parse_number(&imed, &val);
-            if (rc == ERRVAL) {
-                if (val < 0 || val > UINT16_MAX) {
-                    FAILURE(line_num, raw_line, "value must be >= 0 and <= %d",
-                            INT16_MAX);
-                } else {
-                    FAILURE(line_num, raw_line, "invalid value");
-                }
-            } else if (rc == ERRBASE) {
-                FAILURE(line_num, raw_line, "invalid base");
-            }
-
-            LOCCTR = val;
+            handle_org(line, &LOCCTR, line_num, raw_line);
             continue;
         }
 
         if (sv_eq_cstr_ignore_case(tag, "DS")) { // define storage
-            StringView imed = sv_chop_by_type(&line, isspace);
-
-            if (imed.count == 0)
-                FAILURE(line_num, raw_line, "expected value");
-
-            long val;
-            parse_err rc = parse_number(&imed, &val);
-            if (rc == ERRVAL) {
-                if (val < 0 || val > UINT16_MAX) {
-                    FAILURE(line_num, raw_line, "value must be >= 0 and <= %d",
-                            INT16_MAX);
-                } else {
-                    FAILURE(line_num, raw_line, "invalid value");
-                }
-            } else if (rc == ERRBASE) {
-                FAILURE(line_num, raw_line, "invalid base");
-            }
-
-            if (LOCCTR + val > UINT16_MAX + 1) {
-                FAILURE(line_num, raw_line, "directive exceeds address space");
-            }
-
-            LOCCTR += val;
+            handle_ds(line, &LOCCTR, line_num, raw_line);
             continue;
-        } else if (sv_eq_cstr_ignore_case(tag, "DB")) { // define byte
-            size_t count = 1;
-            StringView next = sv_chop_by_type(&line, isspace);
+        }
 
-            if (next.count == 0)
-                FAILURE(line_num, raw_line, "expected value, but got none");
-
-            for (;;) {
-                next = sv_chop_by_type(&line, isspace);
-                if (next.count == 0)
-                    break;
-
-                sv_trim_left(&line);
-
-                ++count;
-            }
-
-            if (LOCCTR + count > UINT16_MAX + 1) {
-                FAILURE(line_num, raw_line, "directive exceeds address space");
-            }
-
-            LOCCTR += count;
+        if (sv_eq_cstr_ignore_case(tag, "DB")) { // define byte
+            handle_db(line, &LOCCTR, line_num, raw_line);
             continue;
-        } else if (sv_eq_cstr_ignore_case(tag, "DW")) { // define word
-            size_t count = 1;
-            StringView next = sv_chop_by_type(&line, isspace);
+        }
 
-            if (next.count == 0)
-                FAILURE(line_num, raw_line, "expected value, but got none");
-
-            for (;;) {
-                next = sv_chop_by_type(&line, isspace);
-
-                if (next.count == 0)
-                    break;
-
-                sv_trim_left(&line);
-
-                ++count;
-            }
-
-            if (LOCCTR + 2 * count > UINT16_MAX + 1) {
-                FAILURE(line_num, raw_line, "directive exceeds address space");
-            }
-
-            LOCCTR += 2 * count;
+        if (sv_eq_cstr_ignore_case(tag, "DW")) { // define word
+            handle_dw(line, &LOCCTR, line_num, raw_line);
             continue;
-        } else if (sv_eq_cstr_ignore_case(tag, "STR")) { // define string
-            StringView str = {0};
-            int rc = sv_get_str_literal_doubleq(line, &str);
+        }
 
-            if (rc != 1) {
-                FAILURE(line_num, raw_line, "expected string literal");
-            }
-
-            sv_remove_doubleq(&str);
-
-            printf("line: " SV_FMT "\n", SV_ARGS(line));
-            printf("string found: " SV_FMT "\n", SV_ARGS(str));
-
-            if (LOCCTR + str.count > UINT16_MAX + 1) {
-                FAILURE(line_num, raw_line, "directive exceeds address space");
-            }
-
-            LOCCTR += str.count;
+        if (sv_eq_cstr_ignore_case(tag, "STR")) { // define string
+            handle_str(line, &LOCCTR, line_num, raw_line);
             continue;
         }
 
@@ -361,21 +495,23 @@ int main(int argc, char **argv)
                 printf("mnemonic found: %s\n", n.mnemonic);
                 uint8_t is_valid;
 
-                StringView operand = sv_chop_by_type(&line, isspace);
+                StringView operand = sv_next_token(&line);
                 AddressingFlags mode = check_instr_addr_mode(tag, operand);
 
                 if (mode == ERR_NO_OPERAND)
-                    FAILURE(line_num, raw_line, "expected operando found none");
+                    FAILURE(path, line_num, line_col, raw_line,
+                            "expected operando found none");
 
                 if (mode == ERR_INVALID)
-                    FAILURE(line_num, raw_line, "invalid operand");
+                    FAILURE(path, line_num, line_col, raw_line,
+                            "invalid operand");
 
                 printf("Operand: " SV_FMT "\n", SV_ARGS(operand));
                 printf("mode found for %s: %s\n", n.mnemonic,
                        get_addr_mode_name(mode));
 
-                // NOP and HLT has supported_modes == 0, we have to check that
-                // case
+                // NOP and HLT has supported_modes == 0, we have to check
+                // that case
                 if (mode == MODE_NO_OPERAND) {
                     is_valid = n.supported_modes == 0;
                 } else {
@@ -386,31 +522,36 @@ int main(int argc, char **argv)
                     size_t instr_size = get_instr_size(&n, mode);
 
                     if (LOCCTR + instr_size > UINT16_MAX + 1) {
-                        FAILURE(line_num, raw_line,
+                        FAILURE(path, line_num, line_col, raw_line,
                                 "instruction exceeds address space");
                     }
 
                     LOCCTR += instr_size;
                 } else {
-                    FAILURE(line_num, raw_line, "Incorrect addressing mode");
+                    FAILURE(path, line_num, line_col, raw_line,
+                            "Incorrect addressing mode");
                 }
                 break;
             }
         }
 
         if (i == SAPIENS_INSTRUCTION_COUNT) {
-            FAILURE(line_num, raw_line, "Unknown instruction");
+            FAILURE(path, line_num, line_col, raw_line, "Unknown instruction");
         }
     }
 
     for (size_t i = 0; i < SYMTAB.count; ++i)
-        printf(SV_FMT " @ %d\n", SV_ARGS(SYMTAB.items[i].name),
-               SYMTAB.items[i].addr);
+        if (SYMTAB.items[i].kind == SYMBOL_ADDR)
+            printf(SV_FMT " @ %d\n", SV_ARGS(SYMTAB.items[i].name),
+                   SYMTAB.items[i].addr);
+        else
+            printf(SV_FMT " : %ld\n", SV_ARGS(SYMTAB.items[i].name),
+                   SYMTAB.items[i].value);
 
     // pass 2
     puts("starting pass 2 phase");
 
-    file = sv(file_buffer);
+    file = file_orig;
     LOCCTR = 0;
     line_num = 0;
     while (file.count > 0) {
@@ -425,22 +566,23 @@ int main(int argc, char **argv)
             continue;
 
         if (has_label(line))
-            (void)sv_chop_by_delim(&line, '"');
+            (void)sv_chop_by_delim(&line, ':');
 
         sv_trim_left(&line);
         if (line.count == 0)
             continue; // label only line
 
         // read next token (mnemonic or directive)
-        StringView tag = sv_chop_by_type(&line, isspace);
-        StringView operand = sv_chop_by_type(&line, isspace);
+        StringView tag = sv_next_token(&line);
+        StringView operand = sv_next_token(&line);
         AddressingFlags mode = check_instr_addr_mode(tag, operand);
 
         if (mode == ERR_NO_OPERAND)
-            FAILURE(line_num, raw_line, "expected operand found none");
+            FAILURE(path, line_num, line_col, raw_line,
+                    "expected operand found none");
 
         if (mode == ERR_INVALID)
-            FAILURE(line_num, raw_line, "invalid operand");
+            FAILURE(path, line_num, line_col, raw_line, "invalid operand");
     }
 
     free(file_buffer);

@@ -1,0 +1,41 @@
+; Missing operands
+; ORG
+;     ORG
+; DS
+;     DB
+;     DW
+; X EQU
+
+; Invalid numbers and bases
+; ORG     12x
+;     DS     102b
+; X EQU     12x
+;     X EQU     -5hZ
+
+; Extra operands
+; ORG 100     200
+;     DS 4     8
+; X EQU 10     20
+
+; Range errors
+;     ORG      65536
+;     ORG      -1
+;     DS       65537
+
+; Invalid symbol
+;     1BAD EQU 10
+
+; Duplicate symbol: uncomment both
+;     ITEM EQU 10
+;     ITEM EQU 20
+
+; Invalid strings
+;     STR
+;     STR     hello
+;     STR     "unfinished
+
+; Storage overflow: uncomment ORG and ONE directive
+; ORG 65535
+;     DB     10 20
+;     DW     10
+     STR    "AB"
