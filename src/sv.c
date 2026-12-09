@@ -133,7 +133,7 @@ int sv_get_str_literal_doubleq(StringView src, StringView *dst)
     while (i < src.count && src.data[i] != '"')
         ++i;
 
-    if (i == src.count)
+    if (i >= src.count)
         return -1;
 
     j = i + 1;
