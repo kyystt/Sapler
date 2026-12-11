@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "dynamic.h"
 #include "isa.h"
@@ -7,6 +8,7 @@
 #include "sv.h"
 
 const char *path = "not provided";
+const char *out_path = "a.out";
 
 #define FAILURE(file_path, err_line_num, err_line_col, err_line, ...)          \
     do {                                                                       \
@@ -61,7 +63,7 @@ const Symbol *symbol_find(const SymbolTable *symtab, const StringView name)
 
 static inline void print_usage(void)
 {
-    fprintf(stderr, "usage: ./sapler [file]\n");
+    fprintf(stderr, "usage: ./sapler <input file> [o] [<output file>]\n");
 }
 
 AddressingFlags check_instr_addr_mode(const StringView instruction,
@@ -240,9 +242,8 @@ static void handle_ds(StringView line, uint32_t *locctr, size_t line_num,
 }
 
 static void handle_db(StringView line, uint32_t *locctr, size_t line_num,
-                      StringView raw_line)
+                      StringView raw_line, uint8_t pass2)
 {
-    size_t count = 1;
     StringView next = sv_next_token(&line);
 
     size_t line_col = next.data - raw_line.data + 1;
@@ -251,20 +252,27 @@ static void handle_db(StringView line, uint32_t *locctr, size_t line_num,
         FAILURE(path, line_num, line_col, raw_line,
                 "expected value, but got none");
 
-    for (;;) {
+    do {
+        size_t line_col = next.data - raw_line.data + 1;
+
+        if (*locctr >= UINT16_MAX + 1)
+            FAILURE(path, line_num, line_col, raw_line,
+                    "directive exceeds address space");
+
+        if (pass2) {
+            long val;
+            parse_err rc = parse_number(&next, &val);
+
+            if (rc == ERRBASE)
+                FAILURE(path, line_num, line_col, raw_line, "invalid base");
+
+            if (rc != OK)
+                FAILURE(path, line_num, line_col, raw_line, "invalid value");
+        }
+
+        ++*locctr;
         next = sv_next_token(&line);
-        if (next.count == 0)
-            break;
-
-        line_col = next.data - raw_line.data + 1;
-        ++count;
-    }
-
-    if (count > UINT16_MAX + 1 - *locctr)
-        FAILURE(path, line_num, line_col, raw_line,
-                "directive exceeds address space");
-
-    *locctr += count;
+    } while (next.count != 0);
 
     return;
 }
@@ -375,13 +383,24 @@ static void handle_equ(StringView line, StringView var, SymbolTable *symtab,
 int main(int argc, char **argv)
 {
 
-    if (argc != 2) {
+    if (argc <= 2) {
         print_usage();
         exit(1);
     }
 
     // extract target file
     path = argv[1];
+
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "-o")) {
+            if (i + 1 != argc)
+                out_path = argv[i + 1];
+            else {
+                print_usage();
+                exit(EXIT_FAILURE);
+            }
+        }
+    }
 
     FILE *fp = fopen(path, "r");
 
@@ -399,6 +418,7 @@ int main(int argc, char **argv)
     // first pass -- goal: find labels
     SymbolTable SYMTAB = {0};
     uint32_t LOCCTR = 0;
+
     size_t line_num = 0, line_col = 0;
 
     while (file.count > 0) {
@@ -473,7 +493,7 @@ int main(int argc, char **argv)
         }
 
         if (sv_eq_cstr_ignore_case(tag, "DB")) { // define byte
-            handle_db(line, &LOCCTR, line_num, raw_line);
+            handle_db(line, &LOCCTR, line_num, raw_line, 0);
             continue;
         }
 
